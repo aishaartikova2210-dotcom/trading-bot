@@ -12,8 +12,6 @@ import logging
 import math
 import os
 import time
-import json
-import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_DOWN
@@ -49,31 +47,30 @@ REVERSAL_SETUPS = ReversalSetupStore(DATA_DIR / "reversal-setups.sqlite3")
 FUTURES_BASE_URL = os.getenv("BINANCE_FUTURES_URL", "https://fapi.binance.com").strip().rstrip("/")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_REPORT_CHAT_ID", "").strip()
-TELEGRAM_CONTROL_USER_ID = os.getenv("TELEGRAM_CONTROL_USER_ID", "").strip()
 BLACKLIST_FILE = Path(os.getenv("ROBOT_BLACKLIST_FILE", str(Path(__file__).with_name("blacklist.txt"))))
 API_KEY = os.getenv("BINANCE_API_KEY", "").strip()
 API_SECRET = os.getenv("BINANCE_API_SECRET", "").strip()
-ENABLE_LIVE_TRADING = True
-TIMEFRAME = "15m"
-MIN_VOLUME_USDT = 2_000_000.0
-MAX_SYMBOLS = 500
-RSI_PERIOD = 21
-RSI_BUY = 25.0
-RSI_SELL = 75.0
-EMA_PERIOD = 200
-EMA_TIMEFRAME = "1h"
-PSAR_TIMEFRAME = "1m"
+ENABLE_LIVE_TRADING = os.getenv("ROBOT_ENABLE_LIVE_TRADING", "false").strip().lower() in {"1", "true", "yes", "on"}
+TIMEFRAME = os.getenv("ROBOT_TIMEFRAME", "15m").strip()
+MIN_VOLUME_USDT = float(os.getenv("ROBOT_MIN_VOLUME_USDT", "1000000"))
+MAX_SYMBOLS = int(os.getenv("ROBOT_MAX_SYMBOLS", "500"))
+RSI_PERIOD = int(os.getenv("ROBOT_RSI_PERIOD", "14"))
+RSI_BUY = float(os.getenv("ROBOT_RSI_BUY", "20"))
+RSI_SELL = float(os.getenv("ROBOT_RSI_SELL", "80"))
+EMA_PERIOD = int(os.getenv("ROBOT_EMA_PERIOD", "200"))
+EMA_TIMEFRAME = os.getenv("ROBOT_EMA_TIMEFRAME", "1h").strip()
+PSAR_TIMEFRAME = os.getenv("ROBOT_PSAR_TIMEFRAME", "1m").strip()
 PSAR_START_STEP = float(os.getenv("ROBOT_PSAR_START_STEP", "0.02"))
 PSAR_MAX_STEP = float(os.getenv("ROBOT_PSAR_MAX_STEP", "0.2"))
-SIGNAL_STRATEGY = "rsi_psar"
+SIGNAL_STRATEGY = os.getenv("ROBOT_SIGNAL_STRATEGY", "rsi_psar").strip().lower()
 MARK_LAST_MAX_DEVIATION_PERCENT = float(os.getenv("ROBOT_MARK_LAST_MAX_DEVIATION_PERCENT", "0.50"))
 MAX_5M_MOVE_PERCENT = float(os.getenv("ROBOT_MAX_5M_MOVE_PERCENT", "1.0"))
 VOLATILITY_COOLDOWN_SECONDS = int(os.getenv("ROBOT_VOLATILITY_COOLDOWN_SECONDS", "300"))
-TP_ROI_PERCENT = Decimal("1.5")
-SCAN_INTERVAL_SECONDS = 60
+TP_ROI_PERCENT = Decimal(os.getenv("ROBOT_TP_ROI_PERCENT", "1"))
+SCAN_INTERVAL_SECONDS = int(os.getenv("ROBOT_SCAN_INTERVAL_SECONDS", "900"))
 SYMBOL_COOLDOWN_SECONDS = int(os.getenv("ROBOT_SYMBOL_COOLDOWN_SECONDS", "3600"))
 MAX_BALANCE_SPLITS = 10
-MAX_OPEN_POSITIONS = 6
+MAX_OPEN_POSITIONS = int(os.getenv("ROBOT_BALANCE_SPLITS", "2"))
 LEVERAGE = 2
 BALANCE_USE = Decimal(os.getenv("ROBOT_BALANCE_USE", "0.98"))
 TP_PCT_OF_BALANCE = Decimal(os.getenv("ROBOT_TP_PCT_OF_BALANCE", "0.01"))
@@ -91,9 +88,6 @@ _SYMBOL_COOLDOWNS: dict[str, float] = {}
 _TRACKED_OPEN_SYMBOLS: set[str] | None = None
 _LAST_REPORT_CHECK = 0.0
 _PENDING_CLOSED_TRADES: dict[str, tuple[dict[str, Any], int]] = {}
-_TRADING_PAUSED = threading.Event()
-_TRADING_STATE_LOCK = threading.Lock()
-_TELEGRAM_CONTROL_THREAD: threading.Thread | None = None
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("binance_readonly_scanner")
@@ -116,71 +110,6 @@ def is_symbol_in_cooldown(symbol: str) -> bool:
         _SYMBOL_COOLDOWNS.pop(symbol, None)
         return False
     return True
-
-
-def position_margin_budget(total_balance: Decimal, available_balance: Decimal) -> Decimal:
-    if not 1 <= MAX_OPEN_POSITIONS <= MAX_BALANCE_SPLITS:
-        raise ScannerError(f"Количество частей баланса должно быть от 1 до {MAX_BALANCE_SPLITS}")
-    if total_balance <= 0 or available_balance <= 0:
-        raise ScannerError("На Futures нет доступного баланса USDT")
-    return min(total_balance / MAX_OPEN_POSITIONS, available_balance * BALANCE_USE)
-
-
-def calculate_take_profit_price(
-    entry_price: Decimal,
-    position_amount: Decimal,
-    leverage: int,
-    roi_percent: Decimal,
-    tick_size: Decimal,
-) -> Decimal:
-    if entry_price <= 0 or position_amount == 0 or leverage < 1 or tick_size <= 0:
-        raise ScannerError("Невозможно рассчитать TP: неверные параметры позиции")
-    if roi_percent <= 0:
-        raise ScannerError("TP ROI должен быть больше 0%")
-    price_change = roi_percent / Decimal("100") / Decimal(leverage)
-    raw_target = entry_price * (
-        Decimal("1") + price_change if position_amount > 0 else Decimal("1") - price_change
-    )
-    return round_to_step(raw_target, tick_size)
-
-
-def validate_position_slot(positions: list[dict[str, Any]], symbol: str) -> None:
-    open_symbols = {position["symbol"] for position in positions}
-    if symbol in open_symbols:
-        raise ScannerError(f"Позиция {symbol} уже открыта")
-    if len(open_symbols) >= MAX_OPEN_POSITIONS:
-        raise ScannerError(f"Достигнут лимит открытых позиций: {MAX_OPEN_POSITIONS}")
-
-
-def prompt_text(label: str, default: str) -> str:
-    answer = input(f"{label} [{default}]: ").strip()
-    return answer or default
-
-
-def prompt_int(label: str, default: int, minimum: int = 1) -> int:
-    while True:
-        answer = prompt_text(label, str(default))
-        try:
-            value = int(answer)
-            if value < minimum:
-                print(f"Введите целое число не меньше {minimum}")
-                continue
-            return value
-        except ValueError:
-            print("Введите целое число")
-
-
-def prompt_float(label: str, default: float, minimum: float = 0.0) -> float:
-    while True:
-        answer = prompt_text(label, str(default))
-        try:
-            value = float(answer)
-            if value < minimum:
-                print(f"Введите число не меньше {minimum}")
-                continue
-            return value
-        except ValueError:
-            print("Введите число")
 
 
 def parse_blacklist_lines(lines: list[str]) -> set[str]:
@@ -403,37 +332,18 @@ def _request_json_once(
             payload = None
         if not response.ok:
             if isinstance(payload, dict):
-                raise ScannerError(
-                    f"Binance API HTTP {response.status_code}, "
-                    f"код {payload.get('code', 'не указан')}: "
-                    f"{payload.get('msg', 'ошибка API')}"
-                )
-            body_preview = (response.text or "").replace("\n", " ")[:300]
-            raise ScannerError(
-                f"Binance API HTTP {response.status_code}; "
-                f"ответ сервера: {body_preview or 'пустой ответ'}"
-            )
+                raise ScannerError(f"Binance API {payload.get('code', response.status_code)}: {payload.get('msg', 'ошибка API')}")
+            response.raise_for_status()
         if payload is None:
-            raise ScannerError(
-                f"Binance вернул некорректный JSON (HTTP {response.status_code})"
-            )
+            raise ScannerError("Binance вернул некорректный JSON")
         return payload
     except requests.RequestException as exc:
         details = str(exc).lower()
         if "name resolution" in details or "failed to resolve" in details or "getaddrinfo" in details:
-            message = "Не удаётся разрешить DNS-имя Binance"
-        elif "ssl" in details or "tls" in details:
-            message = "Ошибка SSL/TLS при подключении к Binance"
-        elif "connection reset" in details:
-            message = "Соединение с Binance было сброшено"
-        elif isinstance(exc, requests.Timeout):
-            message = f"Тайм-аут запроса к Binance ({REQUEST_TIMEOUT_SECONDS} сек)"
-        else:
-            message = f"Сетевая ошибка {exc.__class__.__name__}"
-        # Не выводим URL подписанных запросов: в нём может находиться подпись.
-        if not signed:
-            message += f": {exc}"
-        raise ScannerError(message) from None
+            raise ScannerError("Не удаётся разрешить адрес Binance. Проверьте DNS, интернет или VPN") from None
+        if "ssl" in details or "tls" in details or "connection reset" in details:
+            raise ScannerError("HTTPS-соединение с Binance сброшено сетью") from None
+        raise ScannerError(f"Сетевая ошибка: {exc.__class__.__name__}") from None
 
 
 def get_account_balance() -> tuple[Decimal, Decimal]:
@@ -477,15 +387,14 @@ def format_decimal(value: Decimal) -> str:
     return format(value.normalize(), "f")
 
 
-def send_telegram_text(text: str, chat_id: str | int | None = None) -> bool:
-    target_chat_id = chat_id if chat_id is not None else TELEGRAM_CHAT_ID
-    if not TELEGRAM_TOKEN or not target_chat_id:
+def send_telegram_text(text: str) -> bool:
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         log.warning("Telegram не настроен: событие осталось только в терминале")
         return False
     try:
         response = requests.post(
             f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
-            json={"chat_id": target_chat_id, "text": text},
+            json={"chat_id": TELEGRAM_CHAT_ID, "text": text},
             timeout=(TELEGRAM_CONNECT_TIMEOUT_SECONDS, TELEGRAM_READ_TIMEOUT_SECONDS),
         )
         response.raise_for_status()
@@ -500,128 +409,6 @@ def send_telegram_text(text: str, chat_id: str | int | None = None) -> bool:
     except ValueError:
         log.error("Telegram вернул некорректный ответ")
     return False
-
-
-def handle_telegram_update(update: dict[str, Any]) -> None:
-    message = update.get("message")
-    if not isinstance(message, dict):
-        return
-    sender = message.get("from") or {}
-    chat = message.get("chat") or {}
-    user_id = sender.get("id")
-    chat_id = chat.get("id")
-    text = str(message.get("text") or "").strip()
-    if user_id is None or chat_id is None or not text.startswith("/"):
-        return
-
-    command = text.split(maxsplit=1)[0].split("@", 1)[0].lower()
-    if command == "/id":
-        send_telegram_text(f"Ваш Telegram user ID: {user_id}", chat_id)
-        return
-
-    if not TELEGRAM_CONTROL_USER_ID:
-        send_telegram_text("Управление не настроено. Добавьте TELEGRAM_CONTROL_USER_ID в .env.", chat_id)
-        return
-    if str(user_id) != TELEGRAM_CONTROL_USER_ID:
-        log.warning("Отклонена Telegram-команда от неавторизованного user ID")
-        return
-
-    if command in {"/help", "/commands"}:
-        send_telegram_text(
-            "Команды управления:\n"
-            "/status — состояние бота и позиции\n"
-            "/positions — открытые позиции\n"
-            "/pause или /stop — запретить новые входы\n"
-            "/resume или /start — разрешить новые входы",
-            chat_id,
-        )
-    elif command in {"/pause", "/stop"}:
-        with _TRADING_STATE_LOCK:
-            _TRADING_PAUSED.set()
-        send_telegram_text("⏸ Новые сделки приостановлены. Открытые позиции не закрываю.", chat_id)
-    elif command in {"/resume", "/start"}:
-        with _TRADING_STATE_LOCK:
-            _TRADING_PAUSED.clear()
-        send_telegram_text("▶️ Торговля возобновлена. Новые входы разрешены.", chat_id)
-    elif command == "/status":
-        status = "ПАУЗА: новые входы запрещены" if _TRADING_PAUSED.is_set() else "АКТИВЕН: новые входы разрешены"
-        try:
-            positions = get_open_positions()
-            status += f"\nОткрытых позиций: {len(positions)}/{MAX_OPEN_POSITIONS}"
-        except ScannerError:
-            status += "\nНе удалось получить список позиций с Binance."
-        status += f"\nСтратегия: {strategy_title()}\nRSI: {TIMEFRAME} ({RSI_PERIOD}, {RSI_BUY}/{RSI_SELL})"
-        send_telegram_text(status, chat_id)
-    elif command == "/positions":
-        try:
-            positions = get_open_positions()
-        except ScannerError as exc:
-            send_telegram_text(f"Не удалось загрузить позиции: {exc}", chat_id)
-            return
-        if not positions:
-            send_telegram_text("Открытых позиций нет.", chat_id)
-            return
-        lines = ["Открытые позиции:"]
-        for position in positions:
-            amount = Decimal(str(position.get("positionAmt", "0")))
-            direction = "LONG" if amount > 0 else "SHORT"
-            unrealized = Decimal(str(position.get("unRealizedProfit", "0")))
-            lines.append(
-                f"{position['symbol']} · {direction} · qty {abs(amount)} · "
-                f"вход {position.get('entryPrice', 'n/a')} · PnL {unrealized:+.2f} USDT"
-            )
-        send_telegram_text("\n".join(lines), chat_id)
-    else:
-        send_telegram_text("Неизвестная команда. Отправьте /help.", chat_id)
-
-
-def telegram_control_loop() -> None:
-    endpoint = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates"
-    params: dict[str, Any] = {"timeout": 0, "offset": -1, "allowed_updates": json.dumps(["message"])}
-    try:
-        response = requests.get(endpoint, params=params, timeout=(TELEGRAM_CONNECT_TIMEOUT_SECONDS, 5))
-        payload = response.json()
-        updates = payload.get("result", []) if payload.get("ok") else []
-        if updates:
-            offset = max(int(update["update_id"]) for update in updates) + 1
-        else:
-            offset = 0
-    except (requests.RequestException, ValueError, TypeError, KeyError) as exc:
-        log.warning("Не удалось подготовить Telegram polling: %s", exc.__class__.__name__)
-        offset = 0
-
-    while True:
-        try:
-            response = requests.get(
-                endpoint,
-                params={"timeout": 25, "offset": offset, "allowed_updates": json.dumps(["message"])},
-                timeout=(TELEGRAM_CONNECT_TIMEOUT_SECONDS, 35),
-            )
-            response.raise_for_status()
-            payload = response.json()
-            if not payload.get("ok"):
-                raise ScannerError("Telegram getUpdates вернул ошибку")
-            for update in payload.get("result", []):
-                offset = max(offset, int(update.get("update_id", 0)) + 1)
-                handle_telegram_update(update)
-        except (requests.RequestException, ValueError, ScannerError, TypeError) as exc:
-            log.warning("Telegram control polling error: %s", exc.__class__.__name__)
-            time.sleep(3)
-
-
-def start_telegram_control() -> None:
-    global _TELEGRAM_CONTROL_THREAD
-    if not TELEGRAM_TOKEN:
-        log.warning("Telegram bot token отсутствует; удалённое управление отключено")
-        return
-    if _TELEGRAM_CONTROL_THREAD is not None and _TELEGRAM_CONTROL_THREAD.is_alive():
-        return
-    _TELEGRAM_CONTROL_THREAD = threading.Thread(
-        target=telegram_control_loop,
-        name="telegram-control",
-        daemon=True,
-    )
-    _TELEGRAM_CONTROL_THREAD.start()
 
 
 def format_fill_commission(fills: list[dict[str, Any]]) -> str | None:
@@ -892,8 +679,6 @@ def set_isolated_and_leverage(symbol: str) -> None:
 
 
 def submit_entry_and_brackets(signal: dict[str, Any]) -> dict[str, Any]:
-    if _TRADING_PAUSED.is_set():
-        raise ScannerError("Торговля приостановлена через Telegram")
     if not ENABLE_LIVE_TRADING:
         raise ScannerError("Live-сделки отключены; установите ROBOT_ENABLE_LIVE_TRADING=true только после явного подтверждения")
     if urlparse(FUTURES_BASE_URL).hostname != urlparse("https://fapi.binance.com").hostname:
@@ -918,20 +703,15 @@ def submit_entry_and_brackets(signal: dict[str, Any]) -> dict[str, Any]:
             f"notional={quantity * price}, minNotional={min_notional}"
         )
 
-    if _TRADING_PAUSED.is_set():
-        raise ScannerError("Торговля приостановлена через Telegram")
     set_isolated_and_leverage(symbol)
     entry_side = "BUY" if signal["signal"] == "BUY" else "SELL"
     opened_at_ms = int(time.time() * 1000)
-    with _TRADING_STATE_LOCK:
-        if _TRADING_PAUSED.is_set():
-            raise ScannerError("Торговля приостановлена через Telegram")
-        entry_order = _request_json(
-            "POST",
-            "/fapi/v1/order",
-            {"symbol": symbol, "side": entry_side, "type": "MARKET", "quantity": format_decimal(quantity)},
-            signed=True,
-        )
+    entry_order = _request_json(
+        "POST",
+        "/fapi/v1/order",
+        {"symbol": symbol, "side": entry_side, "type": "MARKET", "quantity": format_decimal(quantity)},
+        signed=True,
+    )
     log.info("Входной market-ордер отправлен: %s %s qty=%s leverage=%dx", symbol, entry_side, quantity, LEVERAGE)
 
     entry_order_id = entry_order.get("orderId") if isinstance(entry_order, dict) else None
@@ -1079,10 +859,6 @@ def run_cycle() -> bool:
     else:
         existing_positions = []
         open_symbols = set()
-
-    if _TRADING_PAUSED.is_set():
-        log.info("Telegram-пауза активна; новые входы не сканирую")
-        return False
 
     results = scan_once(
         stop_on_first_signal=ENABLE_LIVE_TRADING,
@@ -1620,22 +1396,30 @@ def main() -> int:
     global SCAN_INTERVAL_SECONDS, ENABLE_LIVE_TRADING, MAX_OPEN_POSITIONS, TP_ROI_PERCENT
     global EMA_PERIOD, EMA_TIMEFRAME, PSAR_TIMEFRAME
 
-    non_interactive = True
+    print("Настройка запуска Binance Futures")
+    print("Enter оставляет значение по умолчанию")
+
+    non_interactive = os.getenv("ROBOT_NON_INTERACTIVE", "false").strip().lower() in {"1", "true", "yes", "on"}
     if non_interactive:
-        SIGNAL_STRATEGY = "rsi_psar"
-        TIMEFRAME = "15m"
-        MIN_VOLUME_USDT = 2_000_000.0
-        MAX_SYMBOLS = 500
-        RSI_PERIOD = 21
-        RSI_BUY = 25.0
-        RSI_SELL = 75.0
-        EMA_PERIOD = 200
-        EMA_TIMEFRAME = "1h"
-        PSAR_TIMEFRAME = "1m"
-        SCAN_INTERVAL_SECONDS = 60
-        MAX_OPEN_POSITIONS = 6
-        TP_ROI_PERCENT = Decimal("1.5")
-        ENABLE_LIVE_TRADING = True
+        SIGNAL_STRATEGY = os.getenv("ROBOT_SIGNAL_STRATEGY", SIGNAL_STRATEGY).strip().lower()
+        TIMEFRAME = os.getenv("ROBOT_TIMEFRAME", TIMEFRAME).strip()
+        MIN_VOLUME_USDT = float(os.getenv("ROBOT_MIN_VOLUME_USDT", str(MIN_VOLUME_USDT)))
+        MAX_SYMBOLS = min(int(os.getenv("ROBOT_MAX_SYMBOLS", str(MAX_SYMBOLS))), 500)
+        RSI_PERIOD = int(os.getenv("ROBOT_RSI_PERIOD", str(RSI_PERIOD)))
+        RSI_BUY = float(os.getenv("ROBOT_RSI_BUY", str(RSI_BUY)))
+        RSI_SELL = float(os.getenv("ROBOT_RSI_SELL", str(RSI_SELL)))
+        EMA_PERIOD = int(os.getenv("ROBOT_EMA_PERIOD", str(EMA_PERIOD)))
+        EMA_TIMEFRAME = os.getenv("ROBOT_EMA_TIMEFRAME", EMA_TIMEFRAME).strip()
+        PSAR_TIMEFRAME = os.getenv("ROBOT_PSAR_TIMEFRAME", PSAR_TIMEFRAME).strip()
+        SCAN_INTERVAL_SECONDS = int(os.getenv("ROBOT_SCAN_INTERVAL_SECONDS", str(SCAN_INTERVAL_SECONDS)))
+        MAX_OPEN_POSITIONS = int(os.getenv("ROBOT_BALANCE_SPLITS", str(MAX_OPEN_POSITIONS)))
+        TP_ROI_PERCENT = Decimal(os.getenv("ROBOT_TP_ROI_PERCENT", str(TP_ROI_PERCENT)))
+        requested_live_trading = os.getenv("ROBOT_ENABLE_LIVE_TRADING", "false").strip().lower() in {"1", "true", "yes", "on"}
+        live_confirmation = os.getenv("ROBOT_LIVE_TRADING_CONFIRMATION", "")
+        live_trading = requested_live_trading and live_confirmation == "I UNDERSTAND REAL TRADES"
+        if requested_live_trading and not live_trading:
+            log.error("Live-режим не включён: требуется ROBOT_LIVE_TRADING_CONFIRMATION=I UNDERSTAND REAL TRADES")
+        ENABLE_LIVE_TRADING = live_trading
     else:
         SIGNAL_STRATEGY = select_strategy()
         if SIGNAL_STRATEGY in {"rsi_ema", "rsi_ema_reversal", "rsi_psar"}:
@@ -1719,8 +1503,6 @@ def main() -> int:
         offset_ms = sync_server_time_offset()
         log.info("Синхронизация времени Binance выполнена: смещение %+.0f мс", offset_ms)
 
-    start_telegram_control()
-
     mode = "LIVE trading enabled" if ENABLE_LIVE_TRADING else "read-only scanner"
     log.info(
         f"Старт Binance Futures: режим=%s; стратегия=%s; частей баланса=%d; лимит сделок=%d; TP ROI=%.2f%%; монет=%d; timeframe=%s; плечо=%dx; max mark/last=%.2f%%; max 5m move=%.2f%%",
@@ -1769,13 +1551,7 @@ def sync_server_time_offset() -> int:
         try:
             server_ms = int(request_json("/fapi/v1/time")["serverTime"])
         except Exception as exc:
-            log.warning(
-                "Проверка доступности Binance Futures API не прошла "
-                "(GET %s/fapi/v1/time): %s: %s",
-                FUTURES_BASE_URL,
-                exc.__class__.__name__,
-                str(exc),
-            )
+            log.debug("Замер времени Binance не удался: %s", exc.__class__.__name__)
             continue
         monotonic_end = time.monotonic()
         round_trip_seconds = monotonic_end - monotonic_start
