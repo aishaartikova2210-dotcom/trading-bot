@@ -168,7 +168,7 @@ def prompt_int(label: str, default: int, minimum: int = 1) -> int:
 
 
 def prompt_float(label: str, default: float, minimum: float = 0.0) -> float:
-    while True:
+    while True:        
         answer = prompt_text(label, str(default))
         try:
             value = float(answer)
@@ -1574,7 +1574,7 @@ def main() -> int:
         PSAR_TIMEFRAME = "1m"
         SCAN_INTERVAL_SECONDS = 60
         MAX_OPEN_POSITIONS = 6
-        TP_ROI_PERCENT = Decimal("1.5")
+        TP_ROI_PERCENT = Decimal("1")
         ENABLE_LIVE_TRADING = True
     else:
         SIGNAL_STRATEGY = select_strategy()
