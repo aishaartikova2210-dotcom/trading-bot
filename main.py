@@ -1220,3 +1220,5 @@ def send_due_reports(now: datetime | None = None) -> None:
             report_text = format_daily_exchange_report(title, report_data) if report_key.startswith("day:") else format_hourly_exchange_report(title, report_data)
             if send_telegram_text(report_text):
                 TRADE_LEDGER.mark_report_sent(report_key, int(time.time() * 1000))
+if __name__ == "__main__":
+    raise SystemExit(main())
