@@ -62,7 +62,7 @@ RSI_BUY = 25.0
 RSI_SELL = 75.0
 EMA_PERIOD = 200
 EMA_TIMEFRAME = "1h"
-PSAR_TIMEFRAME = "3m"
+PSAR_TIMEFRAME = "1m"
 PSAR_START_STEP = float(os.getenv("ROBOT_PSAR_START_STEP", "0.02"))
 PSAR_MAX_STEP = float(os.getenv("ROBOT_PSAR_MAX_STEP", "0.2"))
 SIGNAL_STRATEGY = "rsi_psar"
@@ -292,151 +292,106 @@ def mark_last_filter_reason(
     return None
 
 
-def order_book_depth_usdt(symbol: str) -> tuple[float | None, float | None]:
-    limit = BOOK_DEPTH_LIMIT if BOOK_DEPTH_LIMIT in {5, 10, 20, 50, 100, 500, 1000} else 20
-    payload = request_json("/fapi/v1/depth", {"symbol": symbol, "limit": limit})
-    if not isinstance(payload, dict):
-        return None, None
-    bids = payload.get("bids")
-    asks = payload.get("asks")
-    if not isinstance(bids, list) or not isinstance(asks, list):
-        return None, None
-
-    bid_depth = 0.0
-    ask_depth = 0.0
-    for side, levels in (("bid", bids), ("ask", asks)):
-        for level in levels:
-            if not isinstance(level, list) or len(level) < 2:
-                continue
-            try:
-                price = float(level[0])
-                quantity = float(level[1])
-            except (TypeError, ValueError):
-                continue
-            if math.isfinite(price) and math.isfinite(quantity) and price > 0 and quantity >= 0:
-                if side == "bid":
-                    bid_depth += price * quantity
-                else:
-                    ask_depth += price * quantity
-    return bid_depth, ask_depth
-
-
-def market_risk_filter_reason(symbol: str, ticker: dict[str, Any]) -> str | None:
-    mark_price = _MARK_PRICE_BY_SYMBOL.get(symbol)
-    try:
-        last_price = float(ticker.get("lastPrice") or 0)
-    except (TypeError, ValueError):
-        last_price = 0.0
-    if mark_price is None:
-        return "mark_price_unavailable"
-
-    deviation = mark_last_deviation_percent(mark_price, last_price)
-    if mark_last_filter_reason(deviation):
-        return "mark_last_deviation"
-
-    funding_percent = _FUNDING_BY_SYMBOL.get(symbol)
-    if funding_percent is None:
-        return "funding_unavailable"
-    if abs(funding_percent) > MAX_ABS_FUNDING_PERCENT:
-        return "extreme_funding"
-
-    spread_percent = book_spread_percent(symbol)
-    if spread_percent is None:
-        return "book_spread_unavailable"
-    if spread_percent > MAX_BOOK_SPREAD_PERCENT:
-        return "wide_spread"
-
-    return None
-
-
-def pre_entry_liquidity_reason(symbol: str) -> str | None:
-    bid_depth, ask_depth = order_book_depth_usdt(symbol)
-    if bid_depth is None or ask_depth is None:
-        return "order_book_unavailable"
-    if bid_depth < MIN_BOOK_DEPTH_USDT or ask_depth < MIN_BOOK_DEPTH_USDT:
-        return "empty_order_book"
-    return None
-
-
-def calculate_rsi(closes: list[float], period: int = RSI_PERIOD) -> float | None:
-    if period < 1 or len(closes) < period + 1:
+def signal_from_rsi(value: float | None, buy_threshold: float = RSI_BUY, sell_threshold: float = RSI_SELL) -> str | None:
+    if value is None:
         return None
-
-    changes = [current - previous for previous, current in zip(closes, closes[1:])]
-    initial = changes[:period]
-    average_gain = sum(max(change, 0.0) for change in initial) / period
-    average_loss = sum(max(-change, 0.0) for change in initial) / period
-
-    for change in changes[period:]:
-        average_gain = (average_gain * (period - 1) + max(change, 0.0)) / period
-        average_loss = (average_loss * (period - 1) + max(-change, 0.0)) / period
-
-    if average_loss == 0:
-        return 100.0 if average_gain > 0 else 50.0
-    relative_strength = average_gain / average_loss
-    return 100.0 - 100.0 / (1.0 + relative_strength)
+    if value < buy_threshold:
+        return "BUY"
+    if value > sell_threshold:
+        return "SELL"
+    return None
 
 
-def calculate_rsi_series(closes: list[float], period: int) -> list[float | None]:
-    return [calculate_rsi(closes[:index + 1], period) for index in range(len(closes))]
+def calculate_ema(closes: list[float], period: int = EMA_PERIOD) -> float | None:
+    values = calculate_ema_series(closes, period)
+    return values[-1] if values else None
 
 
-def calculate_ema_series(values: list[float], period: int) -> list[float | None]:
-    result: list[float | None] = [None] * len(values)
-    if period < 1 or len(values) < period:
-        return result
-
-    current = sum(values[:period]) / period
-    result[period - 1] = current
-    multiplier = 2 / (period + 1)
-    for index in range(period, len(values)):
-        current = (values[index] - current) * multiplier + current
-        result[index] = current
-    return result
+def signal_from_rsi_ema(rsi: float | None, close: float, ema: float | None, buy_threshold: float = RSI_BUY, sell_threshold: float = RSI_SELL) -> str | None:
+    if rsi is None or ema is None:
+        return None
+    if rsi < buy_threshold and close < ema:
+        return "BUY"
+    if rsi > sell_threshold and close > ema:
+        return "SELL"
+    return None
 
 
-def timeframe_milliseconds(timeframe: str) -> int:
-    units = {"m": 60_000, "h": 3_600_000, "d": 86_400_000, "w": 604_800_000}
-    try:
-        amount = int(timeframe[:-1])
-        unit = timeframe[-1]
-        return amount * units[unit]
-    except (ValueError, KeyError, IndexError):
-        raise ScannerError(f"Неподдерживаемый таймфрейм: {timeframe}") from None
+def strategy_title() -> str:
+    if SIGNAL_STRATEGY == "rsi_ema":
+        return f"RSI ({TIMEFRAME}) + EMA({EMA_PERIOD}) {EMA_TIMEFRAME}"
+    if SIGNAL_STRATEGY == "rsi_ema_reversal":
+        return f"RSI ({TIMEFRAME}) + EMA({EMA_PERIOD}) {EMA_TIMEFRAME} + разворот"
+    if SIGNAL_STRATEGY == "rsi_psar":
+        return f"RSI ({TIMEFRAME}) + EMA({EMA_PERIOD}) {EMA_TIMEFRAME} + PSAR ({PSAR_TIMEFRAME})"
+    return f"RSI ({TIMEFRAME})"
 
 
-def align_indicator_values(
-    candles: list[dict[str, Any]],
-    source_candles: list[dict[str, Any]],
-    values: list[float | None],
-    source_timeframe: str,
-) -> list[float | None]:
-    source_close_times = [
-        int(candle["open_time"]) + timeframe_milliseconds(source_timeframe)
-        for candle in source_candles
-    ]
-    source_index = 0
-    current_value: float | None = None
-    aligned: list[float | None] = []
-    for candle in candles:
-        candle_time = int(candle["open_time"])
-        while source_index < len(source_close_times) and source_close_times[source_index] <= candle_time:
-            current_value = values[source_index]
-            source_index += 1
-        aligned.append(current_value)
-    return aligned
+def prompt_choice(label: str, options: set[str], default: str) -> str:
+    while True:
+        answer = prompt_text(label, default)
+        if answer in options:
+            return answer
+        print("Выберите один из вариантов: " + ", ".join(sorted(options)))
 
 
-def _closed_candles(payload: list[list[Any]]) -> list[dict[str, Any]]:
-    return [
-        {
-            "open_time": int(candle[0]),
-            "high": float(candle[2]),
-            "low": float(candle[3]),
-            "close": float(candle[4]),
-        }
-        for candle in payload[:-1]
-    ]
+def select_strategy() -> str:
+    return "rsi_psar"
+
+
+def load_mark_prices() -> dict[str, float]:
+    global _FUNDING_BY_SYMBOL
+    payload = request_json("/fapi/v1/premiumIndex")
+    records = payload if isinstance(payload, list) else [payload]
+    prices: dict[str, float] = {}
+    funding: dict[str, float] = {}
+    for record in records:
+        if not isinstance(record, dict) or not record.get("symbol"):
+            continue
+        try:
+            mark_price = float(record["markPrice"])
+            funding_rate = float(record.get("lastFundingRate", "0") or 0)
+        except (KeyError, TypeError, ValueError):
+            continue
+        symbol = str(record["symbol"])
+        if math.isfinite(mark_price) and mark_price > 0:
+            prices[symbol] = mark_price
+        if math.isfinite(funding_rate):
+            funding[symbol] = funding_rate * 100
+    if not prices:
+        raise ScannerError("Binance не вернул mark price")
+    _FUNDING_BY_SYMBOL = funding
+    return prices
+
+
+def load_book_tickers() -> dict[str, dict[str, float]]:
+    payload = request_json("/fapi/v1/ticker/bookTicker")
+    if not isinstance(payload, list):
+        payload = [payload]
+    books: dict[str, dict[str, float]] = {}
+    for record in payload:
+        if not isinstance(record, dict) or not record.get("symbol"):
+            continue
+        try:
+            bid = float(record["bidPrice"])
+            ask = float(record["askPrice"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if bid > 0 and ask > 0 and math.isfinite(bid) and math.isfinite(ask):
+            books[str(record["symbol"])] = {"bid": bid, "ask": ask}
+    return books
+
+
+def book_spread_percent(symbol: str) -> float | None:
+    book = _BOOK_TICKER_BY_SYMBOL.get(symbol)
+    if not book:
+        return None
+    bid = book["bid"]
+    ask = book["ask"]
+    midpoint = (bid + ask) / 2
+    if midpoint <= 0:
+        return None
+    return (ask - bid) / midpoint * 100
 
 
 def inspect_psar_symbol(
@@ -1220,5 +1175,79 @@ def send_due_reports(now: datetime | None = None) -> None:
             report_text = format_daily_exchange_report(title, report_data) if report_key.startswith("day:") else format_hourly_exchange_report(title, report_data)
             if send_telegram_text(report_text):
                 TRADE_LEDGER.mark_report_sent(report_key, int(time.time() * 1000))
+
+
+def reconcile_closed_trade(symbol: str, closed_at_ms: int) -> bool:
+    trade = TRADE_LEDGER.get_open_trade(symbol)
+    if trade is None:
+        return True
+    if not close_ledger_trade(trade, closed_at_ms):
+        _PENDING_CLOSED_TRADES[symbol] = (trade, closed_at_ms)
+        return False
+    _PENDING_CLOSED_TRADES.pop(symbol, None)
+    return True
+
+
+def retry_pending_trade_closures() -> None:
+    for symbol, (trade, closed_at_ms) in list(_PENDING_CLOSED_TRADES.items()):
+        if close_ledger_trade(trade, closed_at_ms):
+            _PENDING_CLOSED_TRADES.pop(symbol, None)
+
+
+def cancel_algo_orders(symbol: str, algo_ids: list[int]) -> None:
+    for algo_id in algo_ids:
+        try:
+            _request_json("DELETE", "/fapi/v1/algoOrder", {"symbol": symbol, "algoId": algo_id}, signed=True)
+        except ScannerError as exc:
+            if any(code in str(exc) for code in ("-2011", "-2013")):
+                continue
+            raise
+
+
+def fetch_binance_time_range(path: str, base_params: dict[str, Any], start_ms: int, end_ms: int, identity_key: str, limit: int = 1000) -> list[dict[str, Any]]:
+    payload = _request_json("GET", path, {**base_params, "startTime": start_ms, "endTime": end_ms, "limit": limit}, signed=True)
+    if not isinstance(payload, list):
+        raise ScannerError(f"Binance вернул некорректный ответ для {path}")
+    if len(payload) < limit:
+        return payload
+    midpoint = (start_ms + end_ms) // 2
+    first = fetch_binance_time_range(path, base_params, start_ms, midpoint, identity_key, limit)
+    second = fetch_binance_time_range(path, base_params, midpoint + 1, end_ms, identity_key, limit)
+    unique: dict[str, dict[str, Any]] = {}
+    for record in (*first, *second):
+        identity = record.get(identity_key)
+        if identity is None:
+            identity = repr(sorted(record.items()))
+        unique[str(identity)] = record
+    return list(unique.values())
+
+
+def fetch_exchange_report_data(start_ms: int, end_ms: int) -> dict[str, Any]:
+    income_records = fetch_binance_time_range("/fapi/v1/income", {}, start_ms, end_ms, "tranId")
+    realized_symbols = sorted({str(record["symbol"]) for record in income_records if record.get("incomeType") == "REALIZED_PNL" and record.get("symbol")})
+    fills: list[dict[str, Any]] = []
+    for symbol in realized_symbols:
+        fills.extend(fetch_binance_time_range("/fapi/v1/userTrades", {"symbol": symbol}, start_ms, end_ms, "id"))
+    return build_exchange_report_data(income_records, fills)
+
+
+def wait_for_position_close(symbol: str, side: str, bracket_algo_ids: list[int] | None = None) -> None:
+    while True:
+        try:
+            send_due_reports()
+            retry_pending_trade_closures()
+            position = next((item for item in get_open_positions() if item["symbol"] == symbol), None)
+            if position is None:
+                reconcile_closed_trade(symbol, int(time.time() * 1000))
+                start_symbol_cooldown(symbol)
+                return
+            time.sleep(POSITION_POLL_SECONDS)
+        except KeyboardInterrupt:
+            raise
+        except Exception as exc:
+            log.error("Не удалось проверить позицию %s: %s", symbol, exc)
+            time.sleep(POSITION_POLL_SECONDS)
+
+
 if __name__ == "__main__":
     raise SystemExit(main())
