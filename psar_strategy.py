@@ -154,22 +154,15 @@ def advance_psar_setup(
 
         if not current.get("active"):
             if rsi is not None and ema is not None and sar is not None:
+                direction = None
                 if rsi <= buy_threshold and close < float(ema):
-                    if sar < close:
-                        signal = {"signal": "BUY", "setup_open_time": open_time}
-                        current.update(_new_state() | {"last_processed_time": open_time})
-                    else:
-                        current.update({"active": True, "direction": "LONG", "bars_elapsed": 0,
-                                        "setup_open_time": open_time})
-                    continue
-                if rsi >= sell_threshold and close > float(ema):
-                    if sar > close:
-                        signal = {"signal": "SELL", "setup_open_time": open_time}
-                        current.update(_new_state() | {"last_processed_time": open_time})
-                    else:
-                        current.update({"active": True, "direction": "SHORT", "bars_elapsed": 0,
-                                        "setup_open_time": open_time})
-                    continue
+                    direction = "LONG"
+                elif rsi >= sell_threshold and close > float(ema):
+                    direction = "SHORT"
+                if direction:
+                    # Только ставим в ожидание: вход будет после разворота SAR.
+                    current.update({"active": True, "direction": direction, "bars_elapsed": 0,
+                                    "setup_open_time": open_time})
             continue
 
         if open_time > int(current.get("setup_open_time", open_time)):
@@ -188,13 +181,19 @@ def advance_psar_setup(
             # LONG подтверждается только когда предыдущая зона была красной,
             # а последняя закрытая свеча ушла под SAR.
             if previous_sar is not None and previous_sar > float(candles[index - 1]["close"]) and sar < close:
-                signal = {"signal": "BUY", "setup_open_time": current["setup_open_time"]}
+                signal = {"signal": "BUY", "setup_open_time": current["setup_open_time"],
+                          "confirm_time": open_time}
                 current.update(_new_state() | {"last_processed_time": open_time})
         else:
             # SHORT подтверждается при переходе SAR из зелёной зоны над свечи.
             if previous_sar is not None and previous_sar < float(candles[index - 1]["close"]) and sar > close:
-                signal = {"signal": "SELL", "setup_open_time": current["setup_open_time"]}
+                signal = {"signal": "SELL", "setup_open_time": current["setup_open_time"],
+                          "confirm_time": open_time}
                 current.update(_new_state() | {"last_processed_time": open_time})
+
+    # Разворот старше 3 свечей SAR не используем.
+    if signal and signal["confirm_time"] < times[-3:][0]:
+        signal = None
 
     if signal:
         current_rsi = rsi_values[-1]
