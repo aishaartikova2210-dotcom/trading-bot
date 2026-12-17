@@ -1635,7 +1635,7 @@ def main() -> int:
         SCAN_INTERVAL_SECONDS = 60
         MAX_OPEN_POSITIONS = 6
         TP_ROI_PERCENT = Decimal("1.5")
-        ENABLE_LIVE_TRADING = True
+        ENABLE_LIVE_TRADING = False
     else:
         SIGNAL_STRATEGY = select_strategy()
         if SIGNAL_STRATEGY in {"rsi_ema", "rsi_ema_reversal", "rsi_psar"}:
