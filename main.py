@@ -552,6 +552,21 @@ def handle_telegram_update(update: dict[str, Any]) -> None:
             status += "\nНе удалось получить список позиций с Binance."
         status += f"\nСтратегия: {strategy_title()}\nRSI: {TIMEFRAME} ({RSI_PERIOD}, {RSI_BUY}/{RSI_SELL})"
         send_telegram_text(status, chat_id)
+    elif command == "/signals":
+        path = DATA_DIR / "signals.csv"
+        if not path.exists():
+            send_telegram_text("Сигналов пока нет.", chat_id)
+            return
+        try:
+            with path.open("rb") as file:
+                requests.post(
+                    f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendDocument",
+                    data={"chat_id": chat_id},
+                    files={"document": file},
+                    timeout=(TELEGRAM_CONNECT_TIMEOUT_SECONDS, TELEGRAM_READ_TIMEOUT_SECONDS),
+                ).raise_for_status()
+        except requests.RequestException as exc:
+            log.error("Не удалось отправить signals.csv: %s", exc.__class__.__name__)
     elif command == "/positions":
         try:
             positions = get_open_positions()
@@ -1043,6 +1058,20 @@ def wait_for_position_close(
             time.sleep(POSITION_POLL_SECONDS)
 
 
+def record_signal(item: dict[str, Any]) -> None:
+    """Режим без сделок: пишет сигнал в signals.csv и в Telegram."""
+    symbol, side = item["symbol"], item["signal"]
+    moment = datetime.now(ZoneInfo(REPORT_TIMEZONE)).strftime("%Y-%m-%d %H:%M:%S")
+    path = DATA_DIR / "signals.csv"
+    is_new = not path.exists()
+    with path.open("a", encoding="utf-8") as file:
+        if is_new:
+            file.write("time,symbol,side,price,rsi\n")
+        file.write(f"{moment},{symbol},{side},{item['price']},{item['rsi']:.2f}\n")
+    send_telegram_text(f"Сигнал {side} {symbol}\nцена {item['price']}, RSI {item['rsi']:.1f}\n{moment}")
+    start_symbol_cooldown(symbol)  # чтобы один сигнал не повторялся
+
+
 def run_cycle() -> bool:
     """Returns True if it waited for an open position to close."""
     global _TRACKED_OPEN_SYMBOLS
@@ -1095,7 +1124,11 @@ def run_cycle() -> bool:
     if not signals:
         log.info("Сигналов нет")
 
-    if not ENABLE_LIVE_TRADING or not signals:
+    if not ENABLE_LIVE_TRADING:
+        for item in signals:
+            record_signal(item)
+        return False
+    if not signals:
         return False
 
     signal = signals[0]
