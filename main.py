@@ -58,8 +58,8 @@ TIMEFRAME = "15m"
 MIN_VOLUME_USDT = 2_000_000.0
 MAX_SYMBOLS = 500
 RSI_PERIOD = 21
-RSI_BUY = 18.0
-RSI_SELL = 82.0
+RSI_BUY = 25.0
+RSI_SELL = 75.0
 EMA_PERIOD = 200
 EMA_TIMEFRAME = "1h"
 PSAR_TIMEFRAME = "1m"
@@ -67,12 +67,14 @@ PSAR_START_STEP = float(os.getenv("ROBOT_PSAR_START_STEP", "0.02"))
 PSAR_MAX_STEP = float(os.getenv("ROBOT_PSAR_MAX_STEP", "0.2"))
 SIGNAL_STRATEGY = "rsi_psar"
 MARK_LAST_MAX_DEVIATION_PERCENT = float(os.getenv("ROBOT_MARK_LAST_MAX_DEVIATION_PERCENT", "0.50"))
-TP_ROI_PERCENT = Decimal("1")
+MAX_5M_MOVE_PERCENT = float(os.getenv("ROBOT_MAX_5M_MOVE_PERCENT", "1.0"))
+VOLATILITY_COOLDOWN_SECONDS = int(os.getenv("ROBOT_VOLATILITY_COOLDOWN_SECONDS", "300"))
+TP_ROI_PERCENT = Decimal("1.5")
 SCAN_INTERVAL_SECONDS = 60
 SYMBOL_COOLDOWN_SECONDS = int(os.getenv("ROBOT_SYMBOL_COOLDOWN_SECONDS", "3600"))
 MAX_BALANCE_SPLITS = 10
 MAX_OPEN_POSITIONS = 6
-LEVERAGE = 3
+LEVERAGE = 2
 BALANCE_USE = Decimal(os.getenv("ROBOT_BALANCE_USE", "0.98"))
 TP_PCT_OF_BALANCE = Decimal(os.getenv("ROBOT_TP_PCT_OF_BALANCE", "0.01"))
 SL_PCT_OF_BALANCE = Decimal(os.getenv("ROBOT_SL_PCT_OF_BALANCE", "0.9"))
@@ -84,6 +86,7 @@ MAX_WORKERS = 4
 TIME_SYNC_SAMPLES = 5
 _SERVER_TIME_OFFSET_MS = 0
 _MARK_PRICE_BY_SYMBOL: dict[str, float] = {}
+_VOLATILITY_COOLDOWNS: dict[str, float] = {}
 _SYMBOL_COOLDOWNS: dict[str, float] = {}
 _TRACKED_OPEN_SYMBOLS: set[str] | None = None
 _LAST_REPORT_CHECK = 0.0
@@ -168,7 +171,7 @@ def prompt_int(label: str, default: int, minimum: int = 1) -> int:
 
 
 def prompt_float(label: str, default: float, minimum: float = 0.0) -> float:
-    while True:        
+    while True:
         answer = prompt_text(label, str(default))
         try:
             value = float(answer)
@@ -400,18 +403,37 @@ def _request_json_once(
             payload = None
         if not response.ok:
             if isinstance(payload, dict):
-                raise ScannerError(f"Binance API {payload.get('code', response.status_code)}: {payload.get('msg', 'ошибка API')}")
-            response.raise_for_status()
+                raise ScannerError(
+                    f"Binance API HTTP {response.status_code}, "
+                    f"код {payload.get('code', 'не указан')}: "
+                    f"{payload.get('msg', 'ошибка API')}"
+                )
+            body_preview = (response.text or "").replace("\n", " ")[:300]
+            raise ScannerError(
+                f"Binance API HTTP {response.status_code}; "
+                f"ответ сервера: {body_preview or 'пустой ответ'}"
+            )
         if payload is None:
-            raise ScannerError("Binance вернул некорректный JSON")
+            raise ScannerError(
+                f"Binance вернул некорректный JSON (HTTP {response.status_code})"
+            )
         return payload
     except requests.RequestException as exc:
         details = str(exc).lower()
         if "name resolution" in details or "failed to resolve" in details or "getaddrinfo" in details:
-            raise ScannerError("Не удаётся разрешить адрес Binance. Проверьте DNS, интернет или VPN") from None
-        if "ssl" in details or "tls" in details or "connection reset" in details:
-            raise ScannerError("HTTPS-соединение с Binance сброшено сетью") from None
-        raise ScannerError(f"Сетевая ошибка: {exc.__class__.__name__}") from None
+            message = "Не удаётся разрешить DNS-имя Binance"
+        elif "ssl" in details or "tls" in details:
+            message = "Ошибка SSL/TLS при подключении к Binance"
+        elif "connection reset" in details:
+            message = "Соединение с Binance было сброшено"
+        elif isinstance(exc, requests.Timeout):
+            message = f"Тайм-аут запроса к Binance ({REQUEST_TIMEOUT_SECONDS} сек)"
+        else:
+            message = f"Сетевая ошибка {exc.__class__.__name__}"
+        # Не выводим URL подписанных запросов: в нём может находиться подпись.
+        if not signed:
+            message += f": {exc}"
+        raise ScannerError(message) from None
 
 
 def get_account_balance() -> tuple[Decimal, Decimal]:
@@ -1169,6 +1191,24 @@ def mark_last_filter_reason(
     return None
 
 
+def recent_volatility_percent(candles: list[dict[str, Any]]) -> float | None:
+    recent = candles[-5:]
+    if len(recent) < 2:
+        return None
+    closes = [float(candle["close"]) for candle in recent]
+    highs = [float(candle["high"]) for candle in recent]
+    lows = [float(candle["low"]) for candle in recent]
+    if any(not math.isfinite(value) or value <= 0 for value in (*closes, *highs, *lows)):
+        return None
+
+    five_minute_range = (max(highs) - min(lows)) / closes[-1] * 100
+    one_minute_jumps = [
+        abs(current - previous) / previous * 100
+        for previous, current in zip(closes, closes[1:])
+    ]
+    return max(five_minute_range, *one_minute_jumps)
+
+
 def market_risk_filter_reason(symbol: str, ticker: dict[str, Any]) -> str | None:
     mark_price = _MARK_PRICE_BY_SYMBOL.get(symbol)
     try:
@@ -1182,6 +1222,26 @@ def market_risk_filter_reason(symbol: str, ticker: dict[str, Any]) -> str | None
     reason = mark_last_filter_reason(deviation)
     if reason:
         return reason
+
+    current_monotonic = time.monotonic()
+    cooldown_expires = _VOLATILITY_COOLDOWNS.get(symbol)
+    if cooldown_expires is not None:
+        if current_monotonic < cooldown_expires:
+            return "volatility_cooldown"
+        _VOLATILITY_COOLDOWNS.pop(symbol, None)
+
+    payload = request_json(
+        "/fapi/v1/klines",
+        {"symbol": symbol, "interval": "1m", "limit": 6},
+    )
+    if not isinstance(payload, list) or len(payload) < 6:
+        return "volatility_data_unavailable"
+    volatility = recent_volatility_percent(_closed_candles(payload))
+    if volatility is None:
+        return "volatility_data_unavailable"
+    if volatility >= MAX_5M_MOVE_PERCENT:
+        _VOLATILITY_COOLDOWNS[symbol] = current_monotonic + VOLATILITY_COOLDOWN_SECONDS
+        return "high_volatility"
     return None
 
 
@@ -1273,7 +1333,7 @@ def inspect_psar_symbol(
 ) -> dict[str, Any]:
     rsi_payload = request_json(
         "/fapi/v1/klines",
-        {"symbol": symbol, "interval": TIMEFRAME, "limit": RSI_PERIOD + 16},
+        {"symbol": symbol, "interval": TIMEFRAME, "limit": 200},
     )
     if not isinstance(rsi_payload, list) or len(rsi_payload) < RSI_PERIOD + 2:
         return {"symbol": symbol, "state": "not_enough_candles", "volume": volume}
@@ -1309,8 +1369,8 @@ def inspect_psar_symbol(
         psar_values,
         buy_threshold=RSI_BUY,
         sell_threshold=RSI_SELL,
-        long_cancel_rsi=30.0,
-        short_cancel_rsi=70.0,
+        long_cancel_rsi=50.0,
+        short_cancel_rsi=50.0,
         start_step=PSAR_START_STEP,
         maximum_step=PSAR_MAX_STEP,
     )
@@ -1566,15 +1626,15 @@ def main() -> int:
         TIMEFRAME = "15m"
         MIN_VOLUME_USDT = 2_000_000.0
         MAX_SYMBOLS = 500
-        RSI_PERIOD = 21
-        RSI_BUY = 18.0
-        RSI_SELL = 82.0
+        RSI_PERIOD = 16
+        RSI_BUY = 20.0
+        RSI_SELL = 80.0
         EMA_PERIOD = 200
         EMA_TIMEFRAME = "1h"
-        PSAR_TIMEFRAME = "1m"
+        PSAR_TIMEFRAME = "5m"
         SCAN_INTERVAL_SECONDS = 60
         MAX_OPEN_POSITIONS = 6
-        TP_ROI_PERCENT = Decimal("1")
+        TP_ROI_PERCENT = Decimal("1.5")
         ENABLE_LIVE_TRADING = True
     else:
         SIGNAL_STRATEGY = select_strategy()
@@ -1642,8 +1702,8 @@ def main() -> int:
     if RSI_BUY >= RSI_SELL:
         log.error("BUY RSI должен быть меньше SELL RSI")
         return 2
-    if MARK_LAST_MAX_DEVIATION_PERCENT <= 0:
-        log.error("Порог mark/last должен быть положительным")
+    if MARK_LAST_MAX_DEVIATION_PERCENT <= 0 or MAX_5M_MOVE_PERCENT <= 0 or VOLATILITY_COOLDOWN_SECONDS < 1:
+        log.error("Пороги mark/last, волатильности и cooldown должны быть положительными")
         return 2
     if SIGNAL_STRATEGY not in {"rsi", "rsi_ema", "rsi_ema_reversal", "rsi_psar"}:
         log.error("Неизвестный вариант ROBOT_SIGNAL_STRATEGY; выберите RSI, RSI+EMA, разворот или PSAR")
@@ -1663,7 +1723,7 @@ def main() -> int:
 
     mode = "LIVE trading enabled" if ENABLE_LIVE_TRADING else "read-only scanner"
     log.info(
-        f"Старт Binance Futures: режим=%s; стратегия=%s; частей баланса=%d; лимит сделок=%d; TP ROI=%.2f%%; монет=%d; timeframe=%s; плечо=%dx; max mark/last=%.2f%%",
+        f"Старт Binance Futures: режим=%s; стратегия=%s; частей баланса=%d; лимит сделок=%d; TP ROI=%.2f%%; монет=%d; timeframe=%s; плечо=%dx; max mark/last=%.2f%%; max 5m move=%.2f%%",
         mode,
         strategy_title(),
         MAX_OPEN_POSITIONS,
@@ -1673,6 +1733,7 @@ def main() -> int:
         TIMEFRAME,
         LEVERAGE,
         MARK_LAST_MAX_DEVIATION_PERCENT,
+        MAX_5M_MOVE_PERCENT,
     )
     if not ENABLE_LIVE_TRADING:
         log.info("Сделки отключены. Сигналы будут видны в терминале и Telegram")
@@ -1708,7 +1769,13 @@ def sync_server_time_offset() -> int:
         try:
             server_ms = int(request_json("/fapi/v1/time")["serverTime"])
         except Exception as exc:
-            log.debug("Замер времени Binance не удался: %s", exc.__class__.__name__)
+            log.warning(
+                "Проверка доступности Binance Futures API не прошла "
+                "(GET %s/fapi/v1/time): %s: %s",
+                FUTURES_BASE_URL,
+                exc.__class__.__name__,
+                str(exc),
+            )
             continue
         monotonic_end = time.monotonic()
         round_trip_seconds = monotonic_end - monotonic_start
