@@ -53,7 +53,7 @@ TELEGRAM_CONTROL_USER_ID = os.getenv("TELEGRAM_CONTROL_USER_ID", "").strip()
 BLACKLIST_FILE = Path(os.getenv("ROBOT_BLACKLIST_FILE", str(Path(__file__).with_name("blacklist.txt"))))
 API_KEY = os.getenv("BINANCE_API_KEY", "").strip()
 API_SECRET = os.getenv("BINANCE_API_SECRET", "").strip()
-ENABLE_LIVE_TRADING = False
+ENABLE_LIVE_TRADING = True
 TIMEFRAME = "15m"
 MIN_VOLUME_USDT = 2_000_000.0
 MAX_SYMBOLS = 500
@@ -1668,7 +1668,7 @@ def main() -> int:
         SCAN_INTERVAL_SECONDS = 60
         MAX_OPEN_POSITIONS = 6
         TP_ROI_PERCENT = Decimal("1.5")
-        ENABLE_LIVE_TRADING = False
+        ENABLE_LIVE_TRADING = True
     else:
         SIGNAL_STRATEGY = select_strategy()
         if SIGNAL_STRATEGY in {"rsi_ema", "rsi_ema_reversal", "rsi_psar"}:
