@@ -1660,8 +1660,8 @@ def main() -> int:
         MIN_VOLUME_USDT = 2_000_000.0
         MAX_SYMBOLS = 500
         RSI_PERIOD = 16
-        RSI_BUY = 20.0
-        RSI_SELL = 80.0
+        RSI_BUY = 25.0
+        RSI_SELL = 75.0
         EMA_PERIOD = 200
         EMA_TIMEFRAME = "1h"
         PSAR_TIMEFRAME = "5m"
